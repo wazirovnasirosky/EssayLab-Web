@@ -1,0 +1,136 @@
+name: Verify public EssayLab installation
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      SITE: https://wazirovnasirosky.github.io/EssayLab-Web/
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify distribution and wait for GitHub Pages to publish it
+        run: |
+          python3 -u - <<'PY'
+          import hashlib,json,os,time,urllib.request,concurrent.futures
+          from pathlib import Path
+          from urllib.parse import urljoin
+          site=os.environ['SITE']
+          catalog=json.loads(Path('offline.json').read_text())
+          items={f['path']:f for f in catalog['items']}
+          for name, entry in items.items():
+              data=Path(name).read_bytes()
+              assert len(data)==entry['size'] and hashlib.sha256(data).hexdigest()==entry['hash'],name
+          print('Local release',catalog['build'],len(items),'offline resources match')
+          def check(name):
+              target=urljoin(site,name)
+              req=urllib.request.Request(target,headers={'Cache-Control':'no-cache'})
+              with urllib.request.urlopen(req, timeout=15) as res:
+                  assert res.status==200 and res.url==target,target
+                  assert res.read()==Path(name or 'index.html').read_bytes(),target
+          for attempt in range(24):
+              try:
+                  check('')
+                  check('offline.json')
+                  break
+              except Exception as error:
+                  print('Waiting for release',error)
+                  if attempt==23: raise
+                  time.sleep(10)
+          with concurrent.futures.ThreadPoolExecutor(4) as pool:
+              list(pool.map(check,[*items,'sw.js']))
+          print(site,'responded anonymously with the correct release, manifest, worker and all offline assets')
+          PY
+      - name: Prepare WebKit
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser" --ignore-scripts --no-audit --no-fund playwright@1.66.1
+          "$RUNNER_TEMP/browser/node_modules/.bin/playwright" install --with-deps webkit
+      - name: Test offline migration, writing and proof checking from the public address
+        run: |
+          python3 -m http.server 4191 --bind 127.0.0.1 > "$RUNNER_TEMP/local.log" 2>&1 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          export RELEASE="$PWD"
+          cd "$RUNNER_TEMP/browser"
+          node --input-type=module <<'JS'
+          import { webkit } from "playwright";
+          import {readFile} from "node:fs/promises";
+          import assert from "node:assert/strict";
+          const b=await webkit.launch();
+          try {
+            const context=await b.newContext({hasTouch:true, viewport:{width:1280,height:895}});
+            const page=await context.newPage();
+            page.setDefaultTimeout(30000);
+            page.on("pageerror",e=>console.log(e.message));
+            page.on("dialog",d=>d.accept());
+            const btn=(name)=>page.getByRole("button",{name,exact:true});
+            const mode=(name)=>page.locator(".rail").getByTitle(name,{exact:true}).click();
+            const ready=()=>page.locator("footer").getByText(/Offline ready/i).first().waitFor({timeout:60000});
+            const saved=()=>page.locator(".saved").filter({hasText:"Saved locally"}).waitFor();
+            const image=process.env.RELEASE+"/icon-192.png";
+            const prose="A sample argument → liberté";
+            await page.goto("http://127.0.0.1:4191/");
+            await ready();
+            await btn("New essay").tap();
+            await page.getByLabel("Title",{exact:true}).fill("Migration test");
+            await btn("Create essay").tap();
+            await mode("Write");
+            const editor=page.locator(".tiptap");
+            await editor.tap();
+            await page.keyboard.insertText(prose);
+            await saved();
+            await mode("Knowledge");
+            await btn("New source").click();
+            await page.getByLabel("Title",{exact:true}).fill("Evidence test");
+            await page.locator("main input[type=file]").setInputFiles(image);
+            await btn("Download 1").waitFor();
+            await saved();
+            await btn("Import and export").click();
+            await btn("Backups").click();
+            const backup=page.waitForEvent("download");
+            await btn("Library backup").click();
+            await (await backup).saveAs("test.essaylab-backup");
+            console.log("Created a synthetic library on a separate origin");
+            await page.goto(process.env.SITE);
+            await ready();
+            assert.equal(await page.evaluate(()=>navigator.serviceWorker.controller?.scriptURL),process.env.SITE+"sw.js");
+            console.log("Public PWA opened and reported Offline ready");
+            await context.setOffline(true);
+            await btn("Import and export").click();
+            await btn("Import").click();
+            await page.getByLabel("Import file").setInputFiles("test.essaylab-backup");
+            await btn("Merge as copies").click();
+            const book=page.locator("article").getByRole("button",{name:"Migration test",exact:true});
+            await book.waitFor();
+            await page.reload();
+            await book.click();
+            await mode("Write");
+            await editor.waitFor();
+            assert.ok((await editor.innerText()).includes(prose));
+            await editor.tap();
+            await page.keyboard.type("offline");
+            await saved();
+            await page.reload();
+            await editor.waitFor();
+            assert.ok((await editor.innerText()).includes("offline"));
+            await mode("Knowledge");
+            const attachment=page.waitForEvent("download");
+            await btn("Download 1").click();
+            assert.deepEqual(await readFile(await (await attachment).path()),await readFile(image));
+            console.log("Verified offline restore, editing, reopen and attachment bytes");
+            await mode("Deconstruct");
+            await btn("Prove").click();
+            await btn("Verify proof").click();
+            await page.locator("pre").filter({hasText:"Valid as formalised"}).waitFor();
+            console.log("Offline proof verification passed");
+          } finally {await b.close()}
+          JS
